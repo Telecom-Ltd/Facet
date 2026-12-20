@@ -374,7 +374,7 @@ enum Hotd0g {
         // even without token coverage or a parent-directory grant. Only a
         // successful read short-circuits; any failure (including a sandbox-
         // hidden ENOENT) falls through to the shim, which grants first.
-        if let data = try? directReadOptional(path), let data {
+        if let data = try? directReadOptional(path) {
             return data
         }
         return try withTransportLock {
