@@ -299,10 +299,47 @@ enum SBCatalog {
 
     /// On iOS 27+, `/private/var/mobile/Library/Preferences/com.apple.springboard.plist`
     /// is unwritable from a sandboxed app (though writable under TrollStore).
+    /// This gates only tweaks whose *primary* domain is `.springboard`; companion
+    /// writes use the probed `companionSpringboardWritable` below instead.
     static var springboardDomainWritable: Bool {
         if Hotd0g.isUnsandboxed { return true }
         return !ProcessInfo.processInfo.isOperatingSystemAtLeast(
             OperatingSystemVersion(majorVersion: 27, minorVersion: 0, patchVersion: 0))
+    }
+
+    private static let companionProbeLock = NSLock()
+    private static var companionProbeCache: (writable: Bool, date: Date)?
+
+    /// Whether companion writes to the `com.apple.springboard` domain should be
+    /// attempted. The iOS-version gate above is too blunt for companions: on
+    /// iOS 27.2.1 the Library root grant can succeed (per-file grants are refused,
+    /// the root fallback is not), which makes the companion plist reachable even
+    /// though primary springboard-domain tweaks stay hidden. Probe the actual
+    /// grant instead of the OS version. Success is cached for the session;
+    /// failure is cached briefly so a later token activation can still unlock it
+    /// without an app restart, and neither path re-grants (or re-logs) per call.
+    /// The write itself is still best-effort in `apply` — a successful grant
+    /// does not guarantee the plist write lands.
+    static var companionSpringboardWritable: Bool {
+        if springboardDomainWritable { return true }
+        companionProbeLock.lock()
+        if let cache = companionProbeCache,
+           cache.writable || Date().timeIntervalSince(cache.date) < 300 {
+            companionProbeLock.unlock()
+            return cache.writable
+        }
+        companionProbeLock.unlock()
+        let writable: Bool
+        do {
+            try Hotd0g.grant("/private/var/mobile/Library")
+            writable = true
+        } catch {
+            writable = false
+        }
+        companionProbeLock.lock()
+        companionProbeCache = (writable, Date())
+        companionProbeLock.unlock()
+        return writable
     }
 
     static var availableTweaks: [SBTweak] {
@@ -351,6 +388,12 @@ final class SpringBoardModel: ObservableObject {
     @Published var suggestRespring = false
 
     private var baseline: [String: Bool] = [:]
+    /// Keys whose primary domain and companion domain disagree on disk (e.g. the
+    /// key was written to `.GlobalPreferences` by a build that skipped the
+    /// `com.apple.springboard` companion on iOS 27). The toggle shows the primary
+    /// domain's state, but the key counts as dirty so Apply stays available to
+    /// backfill (or clean up) the companion without toggling off and on first.
+    private var incompleteCompanionKeys: Set<String> = []
 
     var accessMethod: String { PlistStore.shared.accessMethod }
     var hasBackup: Bool { PlistDomain.allCases.contains { PlistStore.shared.hasBackup($0) } }
@@ -363,19 +406,27 @@ final class SpringBoardModel: ObservableObject {
         domains.compactMap { PlistStore.shared.backupDate($0) }.max()
     }
 
-    var dirty: Bool { state != baseline }
+    var dirty: Bool { state != baseline || !incompleteCompanionKeys.isEmpty }
 
     func isDirty(for domains: Set<PlistDomain>) -> Bool {
-        SBCatalog.availableTweaks(for: domains).contains { state[$0.key] != baseline[$0.key] }
+        SBCatalog.availableTweaks(for: domains).contains {
+            state[$0.key] != baseline[$0.key] || incompleteCompanionKeys.contains($0.key)
+        }
     }
 
     func load() async {
         guard !loaded else { return }
         let store = PlistStore.shared
         let allTweaks = SBCatalog.availableTweaks
-        let sbWritable = SBCatalog.springboardDomainWritable
-        let activeDomains = Array(Set(allTweaks.flatMap { [$0.domain] + $0.companionDomains.filter { sbWritable || $0 != .springboard } }))
-        let snapshot: [String: Bool] = await Task.detached {
+        let loadedState: ([String: Bool], Set<String>) = await Task.detached {
+            // Probe inside the detached task: granting can block on XPC.
+            let companionWritable = SBCatalog.companionSpringboardWritable
+            func companionIncluded(_ domain: PlistDomain) -> Bool {
+                domain != .springboard || companionWritable
+            }
+            let activeDomains = Array(Set(allTweaks.flatMap {
+                [$0.domain] + $0.companionDomains.filter(companionIncluded)
+            }))
             var dicts: [PlistDomain: [String: Any]] = [:]
             for domain in activeDomains {
                 dicts[domain] = store.dictionary(for: domain)
@@ -392,16 +443,30 @@ final class SpringBoardModel: ObservableObject {
                 }
             }
             var result: [String: Bool] = [:]
+            var incomplete: Set<String> = []
             for tweak in allTweaks {
-                let domainsToCheck = [tweak.domain] + tweak.companionDomains.filter { sbWritable || $0 != .springboard }
-                result[tweak.key] = domainsToCheck.allSatisfy { matches(tweak, in: dicts[$0] ?? [:]) }
+                // The toggle reflects the primary domain. A companion that
+                // disagrees (key present in one, absent in the other) does not
+                // flip the toggle — it marks the key incomplete so Apply can
+                // backfill the companion. This is the migration case for keys
+                // written before companion writes were probed on iOS 27.
+                let primaryOn = matches(tweak, in: dicts[tweak.domain] ?? [:])
+                result[tweak.key] = primaryOn
+                let companions = tweak.companionDomains.filter(companionIncluded)
+                if companions.contains(where: { matches(tweak, in: dicts[$0] ?? [:]) != primaryOn }) {
+                    incomplete.insert(tweak.key)
+                }
             }
-            return result
+            return (result, incomplete)
         }.value
-        state = snapshot
-        baseline = snapshot
+        state = loadedState.0
+        baseline = loadedState.0
+        incompleteCompanionKeys = loadedState.1
         loaded = true
-        FacetLog.shared.append("[springboard] loaded \(snapshot.count) toggles from system plists")
+        FacetLog.shared.append("[springboard] loaded \(loadedState.0.count) toggles from system plists")
+        if !loadedState.1.isEmpty {
+            FacetLog.shared.append("[springboard] companion domain incomplete for: \(loadedState.1.sorted().joined(separator: ", "))")
+        }
     }
 
     func apply(domains: Set<PlistDomain> = Set(PlistDomain.allCases)) async {
@@ -412,18 +477,36 @@ final class SpringBoardModel: ObservableObject {
         let collector = LineCollector(tag: "springboard")
         let desired = state
         let base = baseline
+        let incomplete = incompleteCompanionKeys
         let store = PlistStore.shared
         let sbWritable = SBCatalog.springboardDomainWritable
         let targetDomains = PlistDomain.allCases.filter { domains.contains($0) && (sbWritable || $0 != .springboard) }
 
-        let result: Result<Set<PlistDomain>, Error> = await Task.detached(priority: .userInitiated) {
+        // The Bool reports whether the best-effort companion write landed (or
+        // was not needed), so incomplete keys are only cleared when it did.
+        let result: Result<(Set<PlistDomain>, Bool), Error> = await Task.detached(priority: .userInitiated) {
             do {
                 var writtenDomains: Set<PlistDomain> = []
                 var perDomainChanges: [PlistDomain: [String: Any?]] = [:]
-                for tweak in SBCatalog.availableTweaks(for: domains) where desired[tweak.key] != base[tweak.key] {
-                    let writeDomains = ([tweak.domain] + tweak.companionDomains).filter { domains.contains($0) && (sbWritable || $0 != .springboard) }
+                // Companion writes to `com.apple.springboard` on iOS 27+ go
+                // through this separate best-effort bucket: the domain was
+                // historically assumed unwritable, so a failure there must not
+                // fail the whole apply or mask the primary-domain result.
+                var companionChanges: [String: Any?] = [:]
+                let tweaksToWrite = SBCatalog.availableTweaks(for: domains).filter {
+                    desired[$0.key] != base[$0.key] || incomplete.contains($0.key)
+                }
+                let needsCompanionProbe = !sbWritable && domains.contains(.springboard)
+                    && tweaksToWrite.contains { $0.companionDomains.contains(.springboard) }
+                let companionWritable = needsCompanionProbe && SBCatalog.companionSpringboardWritable
+                for tweak in tweaksToWrite {
+                    let writeDomains = ([tweak.domain] + tweak.companionDomains).filter {
+                        domains.contains($0) && (sbWritable || $0 != .springboard || companionWritable)
+                    }
                     for domain in writeDomains {
-                        var changes = perDomainChanges[domain] ?? [:]
+                        var changes = (domain == .springboard && !sbWritable)
+                            ? companionChanges
+                            : (perDomainChanges[domain] ?? [:])
                         if desired[tweak.key] == true {
                             changes.updateValue(tweak.onValue ?? true, forKey: tweak.key)
                             for extra in tweak.companionKeys {
@@ -435,7 +518,11 @@ final class SpringBoardModel: ObservableObject {
                                 changes.updateValue(Optional<Any>.none, forKey: extra)
                             }
                         }
-                        perDomainChanges[domain] = changes
+                        if domain == .springboard && !sbWritable {
+                            companionChanges = changes
+                        } else {
+                            perDomainChanges[domain] = changes
+                        }
                     }
                 }
                 for domain in targetDomains {
@@ -444,10 +531,27 @@ final class SpringBoardModel: ObservableObject {
                         writtenDomains.insert(domain)
                     }
                 }
-                if writtenDomains.contains(.globalPreferences) {
+                // Not OK when a companion write was needed but the probe (or the
+                // caller's domain scope) kept it from being attempted: those keys
+                // stay incomplete so Apply remains available for a retry.
+                var companionOK = sbWritable || companionWritable
+                    || !tweaksToWrite.contains { $0.companionDomains.contains(.springboard) }
+                if !companionChanges.isEmpty {
+                    do {
+                        _ = try store.write(.springboard, changes: companionChanges, log: { collector.add($0) })
+                        writtenDomains.insert(.springboard)
+                        collector.add("[companion] com.apple.springboard companion keys written")
+                    } catch {
+                        companionOK = false
+                        let line = "[companion] com.apple.springboard write failed (best-effort, primary domains unaffected): \(error.localizedDescription)"
+                        collector.add(line)
+                        FacetLog.shared.append("[springboard] \(line)")
+                    }
+                }
+                if writtenDomains.contains(.globalPreferences) || writtenDomains.contains(.springboard) {
                     store.flushPreferencesDaemon(for: .springboard)
                 }
-                return .success(writtenDomains)
+                return .success((writtenDomains, companionOK))
             } catch {
                 collector.add("[Err] \(error.localizedDescription)")
                 return .failure(error)
@@ -457,9 +561,17 @@ final class SpringBoardModel: ObservableObject {
         busy = false
         log = collector.snapshot
         switch result {
-        case .success(let writtenDomains):
+        case .success((let writtenDomains, let companionOK)):
             for tweak in SBCatalog.availableTweaks(for: domains) {
                 baseline[tweak.key] = desired[tweak.key]
+                if companionOK {
+                    incompleteCompanionKeys.remove(tweak.key)
+                } else if tweak.companionDomains.contains(.springboard),
+                          desired[tweak.key] != base[tweak.key] || incomplete.contains(tweak.key) {
+                    // Companion write did not land; keep the key dirty so the
+                    // user can retry Apply instead of toggling off and on.
+                    incompleteCompanionKeys.insert(tweak.key)
+                }
             }
             let summary = Self.activationSummary(for: writtenDomains, restoring: false)
             suggestRespring = summary.wantsRespring
