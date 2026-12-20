@@ -855,3 +855,4 @@
 "Original Watch pairing settings restored. Restart your iPhone if nanoregistryd still holds the previous compatibility table in memory." = "已還原原始手錶配對設定；如背景 nanoregistryd 仍快取舊相容表，重新啟動一次手機即可恢復。";
 "Existing paired Watch data is preserved. Reopen the Watch app after tapping Apply (restart your iPhone once if nanoregistryd already cached the compatibility table since boot). Note: major protocol mismatches across very distant watchOS generations may still limit some newer watch faces or sync features." = "不會影響已配對手錶的資料。點按「套用」後重開 Watch App 即可配對（若背景 nanoregistryd 自開機後已初始化過舊相容表，重新啟動一次手機即可）。註：跨越多代藍牙同步協定大改時，個別新錶面或同步特性仍可能受限。";
 "Pending changes — tap Apply to write" = "有未套用的修改，請點按「套用」寫入";
+"Some domains could not be restored (their backups are kept): " = "部分網域未能還原（其備份已保留）：";
