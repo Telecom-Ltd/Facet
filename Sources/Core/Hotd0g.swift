@@ -386,6 +386,21 @@ enum Hotd0g {
         }
     }
 
+    /// Syscall failure that keeps its errno, so write paths can tell a
+    /// permission refusal (EPERM/EACCES — eligible for the rename-replace
+    /// fallback below) apart from other I/O errors. Converted to
+    /// `Hotd0gError.io` at the public boundary, preserving the exact
+    /// message format callers and logs already see.
+    private struct PosixFailure: Error {
+        let code: Int32
+        let operation: String
+
+        var isPermissionRefusal: Bool { code == EPERM || code == EACCES }
+        var hotd0gError: Hotd0gError {
+            .io(String(cString: strerror(code)) + " (" + operation + ")")
+        }
+    }
+
     private static func writeDescriptor(_ fd: Int32, _ data: Data) throws {
         var writeErrno: Int32 = 0
         var ok = true
@@ -406,54 +421,178 @@ enum Hotd0g {
             }
         }
         if !ok {
-            throw Hotd0gError.io(String(cString: strerror(writeErrno)) + " (write)")
+            throw PosixFailure(code: writeErrno, operation: "write")
         }
         var truncRes: Int32 = 0
         repeat { truncRes = Darwin.ftruncate(fd, off_t(data.count)) } while truncRes < 0 && errno == EINTR
         guard truncRes == 0 else {
-            throw Hotd0gError.io(String(cString: strerror(errno)) + " (ftruncate)")
+            throw PosixFailure(code: errno, operation: "ftruncate")
         }
         var syncRes: Int32 = 0
         repeat { syncRes = Darwin.fsync(fd) } while syncRes < 0 && errno == EINTR
         guard syncRes == 0 else {
-            throw Hotd0gError.io(String(cString: strerror(errno)) + " (fsync)")
+            throw PosixFailure(code: errno, operation: "fsync")
         }
     }
 
+    // MARK: - Rename-replace fallback
+    //
+    // Some system files refuse an in-place open(O_WRONLY) with EPERM even
+    // after the parent directory grant succeeds — observed on iOS 27.2.1
+    // for Library/Preferences/com.apple.springboard.plist, while sibling
+    // plists (.GlobalPreferences) write in place fine. The directory grant
+    // still covers creating a sibling temp file and rename()ing it over
+    // the target, so a permission refusal on open falls back to that.
+    // This swaps the inode (unlike the in-place write): readers watching
+    // the old vnode miss the change, which is why it is only a fallback.
+    // PlistStore flushes cfprefsd before and after every write, which
+    // clears its cached fd/plist and bumps the generation counter, so
+    // preference readers reload from the new inode regardless.
+    private static let renameFallbackLogLock = NSLock()
+    private static var renameFallbackLogged: Set<String> = []
+
+    private static func logRenameFallbackOnce(for path: String) {
+        renameFallbackLogLock.lock()
+        let firstTime = renameFallbackLogged.insert(path).inserted
+        renameFallbackLogLock.unlock()
+        guard firstTime else { return }
+        FacetLog.shared.append(
+            "[hotd0g] rename-replace fallback used for \((path as NSString).lastPathComponent) (in-place open refused)")
+    }
+
+    /// Writes `data` to a temp file in the target's directory and atomically
+    /// rename()s it over `path`. Caller must already hold a grant covering
+    /// the directory. On any failure the temp file is unlinked and the
+    /// failure is thrown; callers rethrow the original in-place error.
+    private static func renameReplace(_ path: String, _ data: Data) throws {
+        let dir = (path as NSString).deletingLastPathComponent
+        // Preserve the target's permission bits when it exists (preference
+        // plists are 0644); a brand-new file gets 0644.
+        var mode: mode_t = 0o644
+        var st = stat()
+        if stat(path, &st) == 0 {
+            mode = st.st_mode & 0o777
+        }
+        let tmpPath = dir + "/.facet-tmp-" + UUID().uuidString.lowercased()
+        var fd: Int32 = -1
+        repeat {
+            fd = open(tmpPath, O_CREAT | O_EXCL | O_WRONLY, 0o644)
+        } while fd < 0 && errno == EINTR
+        guard fd >= 0 else {
+            throw PosixFailure(code: errno, operation: "open")
+        }
+        var committed = false
+        defer {
+            if !committed { unlink(tmpPath) }
+        }
+        do {
+            try writeDescriptor(fd, data)
+            // writeDescriptor already fsynced; set final mode before the
+            // rename so the target never appears with wrong permissions.
+            // Best-effort: the temp was created 0644 (minus umask), which
+            // is already right for preference plists.
+            _ = fchmod(fd, mode)
+        } catch {
+            close(fd)
+            throw error
+        }
+        guard close(fd) == 0 else {
+            throw PosixFailure(code: errno, operation: "close")
+        }
+        var renameRes: Int32 = 0
+        repeat { renameRes = rename(tmpPath, path) } while renameRes != 0 && errno == EINTR
+        guard renameRes == 0 else {
+            throw PosixFailure(code: errno, operation: "rename")
+        }
+        committed = true
+        // Best-effort directory fsync so the rename itself is durable.
+        let dirFd = open(dir, O_RDONLY | O_DIRECTORY)
+        if dirFd >= 0 {
+            _ = Darwin.fsync(dirFd)
+            close(dirFd)
+        }
+        logRenameFallbackOnce(for: path)
+    }
+
     /// Direct syscall write; see `directReadOptional` for why this can work
-    /// without a parent-directory grant after a per-file grant.
+    /// without a parent-directory grant after a per-file grant. Throws
+    /// `PosixFailure` so callers can inspect the errno.
     private static func directWrite(_ path: String, _ data: Data) throws {
         var fd: Int32 = -1
         repeat { fd = open(path, O_WRONLY) } while fd < 0 && errno == EINTR
         guard fd >= 0 else {
-            throw Hotd0gError.io(String(cString: strerror(errno)) + " (open)")
+            throw PosixFailure(code: errno, operation: "open")
         }
         var needsClose = true
         defer { if needsClose { close(fd) } }
         try writeDescriptor(fd, data)
         needsClose = false
         guard close(fd) == 0 else {
-            throw Hotd0gError.io(String(cString: strerror(errno)) + " (close)")
+            throw PosixFailure(code: errno, operation: "close")
         }
     }
 
     /// Writes in place without pre-truncating on open (truncates only after all
-    /// bytes land, retrying on EINTR). The file must already exist.
+    /// bytes land, retrying on EINTR). The file must already exist. When the
+    /// in-place open is refused with EPERM/EACCES even after granting, falls
+    /// back to rename-replace (see `renameReplace`); if that also fails, the
+    /// original in-place error is thrown.
     static func write(_ path: String, _ data: Data) throws {
         if hasTokenCoverage(for: path) {
-            try directWrite(path, data)
+            do {
+                try directWrite(path, data)
+            } catch let failure as PosixFailure where failure.isPermissionRefusal {
+                // Token coverage already grants the directory, so the temp
+                // file + rename route is available without another grant.
+                do {
+                    try renameReplace(path, data)
+                } catch {
+                    throw failure.hotd0gError
+                }
+            } catch let failure as PosixFailure {
+                throw failure.hotd0gError
+            }
             return
         }
         // Same direct-first rationale as readOptional. Rewriting the full
         // contents through the shim after a partial direct write is safe:
         // both paths write the same bytes and truncate to the same length.
+        var directFailure: PosixFailure?
         do {
             try directWrite(path, data)
             return
-        } catch {
+        } catch let failure as PosixFailure {
+            directFailure = failure
             // Fall through to the granting shim path.
         }
-        try withTransportLock { try check(dict(hd_write_file(path, data))) }
+        do {
+            try withTransportLock { try check(dict(hd_write_file(path, data))) }
+        } catch {
+            // The shim writes in place too, so a permission refusal from
+            // either attempt means in-place is not going to work. Try
+            // rename-replace under a parent-directory grant before giving
+            // up. The shim reports errno only as text, hence the string
+            // check as a secondary trigger; a false positive just costs
+            // one failed rename attempt before the original error throws.
+            let shimRefused: Bool = {
+                guard case Hotd0gError.io(let detail) = error else { return false }
+                let lower = detail.lowercased()
+                return lower.contains("operation not permitted")
+                    || lower.contains("permission denied")
+            }()
+            guard directFailure?.isPermissionRefusal == true || shimRefused else {
+                throw error
+            }
+            try? grant((path as NSString).deletingLastPathComponent)
+            do {
+                try renameReplace(path, data)
+            } catch {
+                if let failure = directFailure, failure.isPermissionRefusal {
+                    throw failure.hotd0gError
+                }
+                throw error
+            }
+        }
     }
 
     /// Writes, creating the file if needed: open with O_CREAT first (without
@@ -474,16 +613,47 @@ enum Hotd0g {
         // ENOENT included: the sandbox can hide a not-yet-granted parent
         // directory entirely, which is indistinguishable from a missing
         // parent until the grant has been attempted.
+        var grantFailure: Error?
         if fd < 0, errno == EACCES || errno == EPERM || errno == ENOENT {
-            try grant(dir)
+            // A refused directory grant is not fatal by itself: an ancestor
+            // grant the caller already holds (e.g. Library root, when the
+            // Preferences grant is refused) may still cover the retry open
+            // and the rename-replace fallback below.
+            do {
+                try grant(dir)
+            } catch {
+                grantFailure = error
+            }
             repeat { fd = open(path, O_CREAT | O_WRONLY, 0o644) } while fd < 0 && errno == EINTR
         }
         guard fd >= 0 else {
-            throw Hotd0gError.io(String(cString: strerror(errno)) + " (open)")
+            let failure = PosixFailure(code: errno, operation: "open")
+            // In-place open refused even after granting: the directory
+            // grant still allows temp-file + rename over the target
+            // (iOS 27.2.1 com.apple.springboard.plist). Only a permission
+            // refusal qualifies; ENOENT means the parent really is
+            // missing/hidden, where the grant error (if any) is the
+            // more useful diagnostic, as before.
+            if failure.isPermissionRefusal {
+                do {
+                    try renameReplace(path, data)
+                    return
+                } catch {
+                    throw failure.hotd0gError
+                }
+            }
+            if let grantFailure {
+                throw grantFailure
+            }
+            throw failure.hotd0gError
         }
         var needsClose = true
         defer { if needsClose { close(fd) } }
-        try writeDescriptor(fd, data)
+        do {
+            try writeDescriptor(fd, data)
+        } catch let failure as PosixFailure {
+            throw failure.hotd0gError
+        }
         needsClose = false
         guard close(fd) == 0 else {
             throw Hotd0gError.io(String(cString: strerror(errno)) + " (close)")

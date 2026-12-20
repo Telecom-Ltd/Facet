@@ -590,31 +590,50 @@ final class SpringBoardModel: ObservableObject {
         let collector = LineCollector(tag: "springboard")
         let store = PlistStore.shared
         let targetDomains = PlistDomain.allCases.filter { domains.contains($0) && store.hasBackup($0) }
-        let result: Result<Set<PlistDomain>, Error> = await Task.detached(priority: .userInitiated) {
-            do {
+        // Per-domain best-effort: one unwritable domain (e.g.
+        // com.apple.springboard on iOS 27.2.1, where the plist open is
+        // refused with EPERM) must not abort the restore of every other
+        // domain or report the whole operation as failed. PlistStore only
+        // clears a domain's snapshot/recorded keys after its write
+        // verifies, so a failed domain keeps its backup for a retry.
+        let outcome: (restored: Set<PlistDomain>, failures: [(PlistDomain, String)]) =
+            await Task.detached(priority: .userInitiated) {
                 var restoredDomains: Set<PlistDomain> = []
+                var failures: [(PlistDomain, String)] = []
                 for domain in targetDomains {
-                    _ = try store.restore(domain, log: { collector.add($0) })
-                    restoredDomains.insert(domain)
+                    do {
+                        _ = try store.restore(domain, log: { collector.add($0) })
+                        restoredDomains.insert(domain)
+                    } catch {
+                        failures.append((domain, error.localizedDescription))
+                        let line = "[restore] \(domain.fileName) restore failed: \(error.localizedDescription)"
+                        collector.add(line)
+                        FacetLog.shared.append("[springboard] \(line)")
+                    }
                 }
-                return .success(restoredDomains)
-            } catch {
-                collector.add("[Err] \(error.localizedDescription)")
-                return .failure(error)
-            }
-        }.value
+                return (restoredDomains, failures)
+            }.value
         busy = false
         log = collector.snapshot
-        switch result {
-        case .success(let restoredDomains):
+        if outcome.failures.isEmpty {
             loaded = false
             await load()
-            let summary = Self.activationSummary(for: restoredDomains, restoring: true)
+            let summary = Self.activationSummary(for: outcome.restored, restoring: true)
             suggestRespring = summary.wantsRespring
             alertMessage = summary.message
-        case .failure(let error):
+        } else if outcome.restored.isEmpty {
             suggestRespring = false
-            alertMessage = L("Failed: ") + error.localizedDescription
+            alertMessage = L("Failed: ")
+                + outcome.failures.map { "\($0.0.fileName): \($0.1)" }.joined(separator: "\n")
+        } else {
+            loaded = false
+            await load()
+            let summary = Self.activationSummary(for: outcome.restored, restoring: true)
+            suggestRespring = summary.wantsRespring
+            let failedNames = outcome.failures.map { $0.0.fileName }.joined(separator: ", ")
+            alertMessage = summary.message + "\n"
+                + L("Some domains could not be restored (their backups are kept): ")
+                + failedNames
         }
     }
 
