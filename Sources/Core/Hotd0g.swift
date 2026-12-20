@@ -279,38 +279,103 @@ enum Hotd0g {
         return false
     }()
 
+    // MARK: - Grant failure cache
+    //
+    // Some paths are refused deterministically on a given iOS build (e.g.
+    // `/private/var/mobile/Library` and `Library/SpringBoard` on iOS 27.2.1
+    // fail with "the sandbox extension could not be consumed" every time).
+    // Callers such as `ensureDirectory`/`fileExists` retry those grants on
+    // every load, which spams the log and burns an XPC round-trip each time
+    // (observed: 174 identical failures in one session). Cache only those
+    // deterministic refusals, briefly, per normalized path. Transient XPC
+    // errors are never cached, successes clear any cached failure, and an
+    // imported token bypasses the cache via the coverage check in `grant`.
+    private static let grantFailureLock = NSLock()
+    private static var grantFailures: [String: (date: Date, detail: String)] = [:]
+    private static let grantFailureTTL: TimeInterval = 300
+
+    private static func isDeterministicGrantFailure(_ detail: String) -> Bool {
+        let lower = detail.lowercased()
+        return lower.contains("could not be consumed")
+            || lower.contains("could not resolve the directory inode")
+            || lower.contains("-1005")
+    }
+
+    private static func cachedGrantFailure(for key: String) -> String? {
+        grantFailureLock.lock()
+        defer { grantFailureLock.unlock() }
+        guard let failure = grantFailures[key] else { return nil }
+        if Date().timeIntervalSince(failure.date) > grantFailureTTL {
+            grantFailures.removeValue(forKey: key)
+            return nil
+        }
+        return failure.detail
+    }
+
     static func grant(_ path: String) throws {
         if isUnsandboxed { return }
         if hasTokenCoverage(for: path) { return }
-        try withTransportLock { try check(dict(hd_grant_path(path))) }
+        let key = normalizePath(path)
+        if let detail = cachedGrantFailure(for: key) {
+            throw Hotd0gError.access(detail)
+        }
+        do {
+            try withTransportLock { try check(dict(hd_grant_path(path))) }
+            grantFailureLock.lock()
+            grantFailures.removeValue(forKey: key)
+            grantFailureLock.unlock()
+        } catch let error as Hotd0gError {
+            if case .access(let detail) = error, isDeterministicGrantFailure(detail) {
+                grantFailureLock.lock()
+                grantFailures[key] = (Date(), detail)
+                grantFailureLock.unlock()
+            }
+            throw error
+        }
     }
 
     // MARK: - File I/O
 
+    /// Direct syscall read. Succeeds when a sandbox extension for this exact
+    /// file (or an ancestor) was already consumed in this process — which is
+    /// the case after a per-file grant even when the parent directory grant
+    /// is refused (iOS 27.2.1 Library/Preferences). Throws on any failure;
+    /// returns nil only for ENOENT.
+    private static func directReadOptional(_ path: String) throws -> Data? {
+        var fd: Int32 = -1
+        repeat { fd = open(path, O_RDONLY) } while fd < 0 && errno == EINTR
+        if fd < 0 {
+            if errno == ENOENT { return nil }
+            throw Hotd0gError.io(String(cString: strerror(errno)) + " (open)")
+        }
+        defer { close(fd) }
+        var out = Data()
+        var buf = [UInt8](repeating: 0, count: 16384)
+        while true {
+            let n = Darwin.read(fd, &buf, buf.count)
+            if n < 0 && errno == EINTR { continue }
+            if n > 0 {
+                out.append(contentsOf: buf[0..<n])
+            } else if n == 0 {
+                break
+            } else {
+                throw Hotd0gError.io(String(cString: strerror(errno)) + " (read)")
+            }
+        }
+        return out
+    }
+
     /// Reads a whole file, or nil when it does not exist.
     static func readOptional(_ path: String) throws -> Data? {
         if hasTokenCoverage(for: path) {
-            var fd: Int32 = -1
-            repeat { fd = open(path, O_RDONLY) } while fd < 0 && errno == EINTR
-            if fd < 0 {
-                if errno == ENOENT { return nil }
-                throw Hotd0gError.io(String(cString: strerror(errno)) + " (open)")
-            }
-            defer { close(fd) }
-            var out = Data()
-            var buf = [UInt8](repeating: 0, count: 16384)
-            while true {
-                let n = Darwin.read(fd, &buf, buf.count)
-                if n < 0 && errno == EINTR { continue }
-                if n > 0 {
-                    out.append(contentsOf: buf[0..<n])
-                } else if n == 0 {
-                    break
-                } else {
-                    throw Hotd0gError.io(String(cString: strerror(errno)) + " (read)")
-                }
-            }
-            return out
+            return try directReadOptional(path)
+        }
+        // A previously consumed per-file extension makes the direct read work
+        // even without token coverage or a parent-directory grant. Only a
+        // successful read short-circuits; any failure (including a sandbox-
+        // hidden ENOENT) falls through to the shim, which grants first.
+        if let data = try? directReadOptional(path), let data {
+            return data
         }
         return try withTransportLock {
             let result = dict(hd_read_file(path))
@@ -355,34 +420,50 @@ enum Hotd0g {
         }
     }
 
+    /// Direct syscall write; see `directReadOptional` for why this can work
+    /// without a parent-directory grant after a per-file grant.
+    private static func directWrite(_ path: String, _ data: Data) throws {
+        var fd: Int32 = -1
+        repeat { fd = open(path, O_WRONLY) } while fd < 0 && errno == EINTR
+        guard fd >= 0 else {
+            throw Hotd0gError.io(String(cString: strerror(errno)) + " (open)")
+        }
+        var needsClose = true
+        defer { if needsClose { close(fd) } }
+        try writeDescriptor(fd, data)
+        needsClose = false
+        guard close(fd) == 0 else {
+            throw Hotd0gError.io(String(cString: strerror(errno)) + " (close)")
+        }
+    }
+
     /// Writes in place without pre-truncating on open (truncates only after all
     /// bytes land, retrying on EINTR). The file must already exist.
     static func write(_ path: String, _ data: Data) throws {
         if hasTokenCoverage(for: path) {
-            var fd: Int32 = -1
-            repeat { fd = open(path, O_WRONLY) } while fd < 0 && errno == EINTR
-            guard fd >= 0 else {
-                throw Hotd0gError.io(String(cString: strerror(errno)) + " (open)")
-            }
-            var needsClose = true
-            defer { if needsClose { close(fd) } }
-            try writeDescriptor(fd, data)
-            needsClose = false
-            guard close(fd) == 0 else {
-                throw Hotd0gError.io(String(cString: strerror(errno)) + " (close)")
-            }
+            try directWrite(path, data)
             return
+        }
+        // Same direct-first rationale as readOptional. Rewriting the full
+        // contents through the shim after a partial direct write is safe:
+        // both paths write the same bytes and truncate to the same length.
+        do {
+            try directWrite(path, data)
+            return
+        } catch {
+            // Fall through to the granting shim path.
         }
         try withTransportLock { try check(dict(hd_write_file(path, data))) }
     }
 
-    /// Writes, creating the file if needed: grant the parent directory, then
-    /// open with O_CREAT (without O_TRUNC so a failed write does not zero out
-    /// an existing file before bytes are written).
+    /// Writes, creating the file if needed: open with O_CREAT first (without
+    /// O_TRUNC so a failed write does not zero out an existing file before
+    /// bytes are written), granting the parent directory only if the open is
+    /// refused. Granting unconditionally first made per-file grants useless
+    /// on builds that refuse the parent directory (iOS 27.2.1 Preferences).
     static func writeCreating(_ path: String, _ data: Data) throws {
         try withTransportLock {
             let dir = (path as NSString).deletingLastPathComponent
-            try grant(dir)
             try openWriteCreate(path, data, regrantDir: dir)
         }
     }
@@ -390,7 +471,10 @@ enum Hotd0g {
     private static func openWriteCreate(_ path: String, _ data: Data, regrantDir dir: String) throws {
         var fd: Int32 = -1
         repeat { fd = open(path, O_CREAT | O_WRONLY, 0o644) } while fd < 0 && errno == EINTR
-        if fd < 0, errno == EACCES || errno == EPERM {
+        // ENOENT included: the sandbox can hide a not-yet-granted parent
+        // directory entirely, which is indistinguishable from a missing
+        // parent until the grant has been attempted.
+        if fd < 0, errno == EACCES || errno == EPERM || errno == ENOENT {
             try grant(dir)
             repeat { fd = open(path, O_CREAT | O_WRONLY, 0o644) } while fd < 0 && errno == EINTR
         }

@@ -79,7 +79,15 @@ final class PlistStore {
 
     let accessMethod = "hotd0g · Library/Preferences"
     private let recordKey = "Facet.prefs.written.v1"
-    private let inPlaceBackupDir = "/private/var/mobile/Library/SpringBoard/.facet-prefs"
+    /// Snapshots used to live in-place under SpringBoard. On iOS 27.2.1 the
+    /// SpringBoard directory grant is refused outright, so backups now live
+    /// in the app's own container; the in-place location is read once per
+    /// domain per session purely to migrate snapshots written by older
+    /// builds, and is never granted just to store a new backup.
+    private let legacyInPlaceBackupDir = "/private/var/mobile/Library/SpringBoard/.facet-prefs"
+    private let snapshotStateLock = NSLock()
+    private var inPlaceSnapshotChecked: Set<String> = []
+    private var inPlaceSnapshotFound: Set<String> = []
 
     private typealias CFPreferencesFlushFn = @convention(c) (CFString, CFString) -> Void
 
@@ -111,44 +119,80 @@ final class PlistStore {
         return map[domain.rawValue] ?? []
     }
 
-    private func legacySnapshotURL(_ domain: PlistDomain) -> URL {
+    private func localSnapshotDirectory() -> URL {
         FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("Facet/PreferenceBackups")
-            .appendingPathComponent(domain.fileName)
+            .appendingPathComponent("Facet/PreferenceBackups", isDirectory: true)
     }
 
-    private func snapshotPath(_ domain: PlistDomain) -> String {
-        inPlaceBackupDir + "/" + domain.rawValue + ".snapshot.plist"
+    private func localSnapshotURL(_ domain: PlistDomain) -> URL {
+        localSnapshotDirectory()
+            .appendingPathComponent(domain.rawValue + ".snapshot.plist")
     }
 
-    private func migrateLegacyIfNeeded(_ domain: PlistDomain) {
-        let legacy = legacySnapshotURL(domain)
-        guard FileManager.default.fileExists(atPath: legacy.path),
-              let data = try? Data(contentsOf: legacy) else { return }
-        let dest = snapshotPath(domain)
-        if !Hotd0g.fileExists(dest) {
-            try? Hotd0g.ensureDirectory(inPlaceBackupDir)
-            try? Hotd0g.writeCreating(dest, data)
-        }
-        if Hotd0g.fileExists(dest) {
-            try? FileManager.default.removeItem(at: legacy)
-        }
+    /// Pre-SpringBoard snapshot location (same container directory, older
+    /// file name). Still read for compatibility; never written anymore.
+    private func legacyLocalSnapshotURL(_ domain: PlistDomain) -> URL {
+        localSnapshotDirectory().appendingPathComponent(domain.fileName)
     }
 
-    /// An empty array records an originally absent key. A single element preserves
-    /// its exact plist value, including an explicit false or an empty collection.
-    private func originals(_ domain: PlistDomain) throws -> [String: [Any]] {
-        migrateLegacyIfNeeded(domain)
-        let path = snapshotPath(domain)
-        let url = URL(fileURLWithPath: path)
-        guard let data = try Hotd0g.readOptional(path) else {
-            return [:]
+    private func legacyInPlaceSnapshotPath(_ domain: PlistDomain) -> String {
+        legacyInPlaceBackupDir + "/" + domain.rawValue + ".snapshot.plist"
+    }
+
+    private func writeLocalSnapshot(_ data: Data, for domain: PlistDomain) throws {
+        try FileManager.default.createDirectory(
+            at: localSnapshotDirectory(), withIntermediateDirectories: true)
+        try data.write(to: localSnapshotURL(domain), options: .atomic)
+    }
+
+    /// One-shot read of a snapshot an older build left under SpringBoard.
+    /// The directory grant is refused on some builds (iOS 27.2.1), so this
+    /// must not run on every load: each domain is probed at most once per
+    /// session, and a found snapshot is copied into the app container so
+    /// later reads never touch SpringBoard again.
+    private func readLegacyInPlaceSnapshotOnce(_ domain: PlistDomain) -> Data? {
+        snapshotStateLock.lock()
+        let alreadyChecked = inPlaceSnapshotChecked.contains(domain.rawValue)
+        if !alreadyChecked {
+            inPlaceSnapshotChecked.insert(domain.rawValue)
         }
+        snapshotStateLock.unlock()
+        guard !alreadyChecked else { return nil }
+
+        guard let data = (try? Hotd0g.readOptional(legacyInPlaceSnapshotPath(domain))) ?? nil else {
+            return nil
+        }
+        snapshotStateLock.lock()
+        inPlaceSnapshotFound.insert(domain.rawValue)
+        snapshotStateLock.unlock()
+        try? writeLocalSnapshot(data, for: domain)
+        return data
+    }
+
+    private func parseSnapshot(_ data: Data, at url: URL) throws -> [String: [Any]] {
         guard let values = try StoredFile.dictionary(data, at: url) as? [String: [Any]],
               !values.isEmpty, values.values.allSatisfy({ $0.count <= 1 }) else {
             throw CocoaError(.fileReadCorruptFile)
         }
         return values
+    }
+
+    /// An empty array records an originally absent key. A single element preserves
+    /// its exact plist value, including an explicit false or an empty collection.
+    private func originals(_ domain: PlistDomain) throws -> [String: [Any]] {
+        let local = localSnapshotURL(domain)
+        if let data = try? Data(contentsOf: local) {
+            return try parseSnapshot(data, at: local)
+        }
+        let legacyLocal = legacyLocalSnapshotURL(domain)
+        if let data = try? Data(contentsOf: legacyLocal) {
+            return try parseSnapshot(data, at: legacyLocal)
+        }
+        if let data = readLegacyInPlaceSnapshotOnce(domain) {
+            return try parseSnapshot(
+                data, at: URL(fileURLWithPath: legacyInPlaceSnapshotPath(domain)))
+        }
+        return [:]
     }
 
     private func snapshot(_ domain: PlistDomain, keys: [String], current: [String: Any]) throws {
@@ -163,14 +207,24 @@ final class PlistStore {
         guard !saved.isEmpty else {
             return
         }
-        try Hotd0g.ensureDirectory(inPlaceBackupDir)
         let bytes = try PropertyListSerialization.data(fromPropertyList: saved, format: .binary, options: 0)
-        try Hotd0g.writeCreating(snapshotPath(domain), bytes)
+        try writeLocalSnapshot(bytes, for: domain)
     }
 
     func backupDate(_ domain: PlistDomain) -> Date? {
-        migrateLegacyIfNeeded(domain)
-        return Hotd0g.modificationDate(snapshotPath(domain))
+        for url in [localSnapshotURL(domain), legacyLocalSnapshotURL(domain)] {
+            if let date = try? FileManager.default
+                .attributesOfItem(atPath: url.path)[.modificationDate] as? Date {
+                return date
+            }
+        }
+        // Only stat the in-place snapshot if an earlier probe actually found
+        // one; never grant SpringBoard just to render a date.
+        snapshotStateLock.lock()
+        let foundInPlace = inPlaceSnapshotFound.contains(domain.rawValue)
+        snapshotStateLock.unlock()
+        guard foundInPlace else { return nil }
+        return Hotd0g.modificationDate(legacyInPlaceSnapshotPath(domain))
     }
 
     private func clearRecorded(_ domain: PlistDomain) {
@@ -198,19 +252,54 @@ final class PlistStore {
         Array(dictionary(for: domain).keys).sorted()
     }
 
+    private func preferencesPath(_ domain: PlistDomain) -> String {
+        "/private/var/mobile/Library/Preferences/" + domain.fileName
+    }
+
+    /// Obtains access for a preference plist without requiring the Library
+    /// root grant, which iOS 27.2.1 refuses even though narrower grants
+    /// (FrontBoard, CallServices, …) succeed there. Tries the plist file
+    /// itself first, then the Preferences directory, then the Library root
+    /// (the historical route, still the one that works on builds where the
+    /// narrower grants are refused). Any single success is enough: the
+    /// consumed extension covers the file for the direct syscalls in
+    /// `Hotd0g.readOptional`/`writeCreating`.
+    private func grantPreferencesAccess(for domain: PlistDomain) throws {
+        let candidates = [
+            preferencesPath(domain),
+            "/private/var/mobile/Library/Preferences",
+            "/private/var/mobile/Library",
+        ]
+        var failures: [String] = []
+        for candidate in candidates {
+            do {
+                try Hotd0g.grant(candidate)
+                return
+            } catch {
+                failures.append("\(candidate): \(error.localizedDescription)")
+            }
+        }
+        throw PlistStoreError.io(
+            "could not obtain access via any of: " + failures.joined(separator: "; "))
+    }
+
     private func readDiskDictionary(_ domain: PlistDomain) -> [String: Any]? {
-        guard (try? Hotd0g.grant("/private/var/mobile/Library")) != nil else { return nil }
+        guard (try? grantPreferencesAccess(for: domain)) != nil else { return nil }
         flushPreferencesDaemon(for: domain)
-        let path = "/private/var/mobile/Library/Preferences/" + domain.fileName
-        guard let data = FileManager.default.contents(atPath: path),
+        let path = preferencesPath(domain)
+        guard let data = (try? Hotd0g.readOptional(path)) ?? nil,
               let obj = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil),
               let parsed = obj as? [String: Any] else { return nil }
         return parsed
     }
 
     func hasBackup(_ domain: PlistDomain) -> Bool {
-        migrateLegacyIfNeeded(domain)
-        return !recordedKeys(domain).isEmpty || Hotd0g.fileExists(snapshotPath(domain))
+        if !recordedKeys(domain).isEmpty { return true }
+        if FileManager.default.fileExists(atPath: localSnapshotURL(domain).path) { return true }
+        if FileManager.default.fileExists(atPath: legacyLocalSnapshotURL(domain).path) { return true }
+        snapshotStateLock.lock()
+        defer { snapshotStateLock.unlock() }
+        return inPlaceSnapshotFound.contains(domain.rawValue)
     }
 
     // MARK: - Write
@@ -236,17 +325,12 @@ final class PlistStore {
         }
     }
 
-    /// Writes the plist file directly after granting `/private/var/mobile/Library`.
+    /// Writes the plist file directly after granting access to it (see
+    /// `grantPreferencesAccess` for the file → Preferences → Library order).
     private func writeFileFallback(_ domain: PlistDomain, changes: [String: Any?],
                                    captureOriginals: Bool, log: (String) -> Void) throws {
-        do {
-            try Hotd0g.grant("/private/var/mobile/Library")
-        } catch let err as Hotd0gError {
-            throw err
-        } catch {
-            throw PlistStoreError.io("Library grant failed: \(error.localizedDescription)")
-        }
-        let path = "/private/var/mobile/Library/Preferences/" + domain.fileName
+        try grantPreferencesAccess(for: domain)
+        let path = preferencesPath(domain)
         let url = URL(fileURLWithPath: path)
         // Flush cfprefsd before reading so any pending dirty keys in memory are
         // committed to disk first and cfprefsd drops its cached _plist / fd.
@@ -308,7 +392,17 @@ final class PlistStore {
         }
         try writeFileFallback(domain, changes: changes, captureOriginals: false, log: log)
         if !saved.isEmpty {
-            try? Hotd0g.remove(snapshotPath(domain))
+            try? FileManager.default.removeItem(at: localSnapshotURL(domain))
+            try? FileManager.default.removeItem(at: legacyLocalSnapshotURL(domain))
+            // Clean up the migrated in-place copy only when one was actually
+            // found this session; otherwise this would grant SpringBoard
+            // for nothing on builds that refuse it.
+            snapshotStateLock.lock()
+            let foundInPlace = inPlaceSnapshotFound.contains(domain.rawValue)
+            snapshotStateLock.unlock()
+            if foundInPlace {
+                try? Hotd0g.remove(legacyInPlaceSnapshotPath(domain))
+            }
         }
         clearRecorded(domain)
         return domain.activation == .respring
